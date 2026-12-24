@@ -1,0 +1,81 @@
+name: Probe 682
+on:
+  push:
+    branches: ["probe/682"]
+permissions:
+  contents: read
+env:
+  OLD_FLAGS: "-Copt-level=2 -Ctarget-feature=+fp16,+fhm"
+  NEW_FLAGS: "-Ctarget-feature=+fp16,+fhm"
+jobs:
+  check:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Build 1.98.1 default level, arm: new, cmd: "cargo build -v --release --workspace --features ci" }
+          - { name: Test release level 2, arm: old, cmd: "cargo test --release --features ci --lib --bins --tests" }
+          - { name: Test release default level, arm: new, cmd: "cargo test --release --features ci --lib --bins --tests" }
+          - { name: Test debug level 2, arm: old, cmd: "cargo test --features ci,kornia-algebra/approx" }
+          - { name: Test debug default level, arm: new, cmd: "cargo test --features ci,kornia-algebra/approx" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { submodules: recursive }
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+        with: { pixi-version: v0.73.0, cache: false }
+      - name: Run
+        shell: bash
+        run: |
+          export RUSTFLAGS="${{ matrix.arm == 'old' && env.OLD_FLAGS || env.NEW_FLAGS }}"
+          uname -m; pixi run rustc -vV; echo "RUSTFLAGS=$RUSTFLAGS"
+          time pixi run ${{ matrix.cmd }}
+  msrv:
+    name: Build MSRV 1.95 default level
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { submodules: recursive }
+      - name: Build kornia-3d
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal --no-self-update
+          export RUSTFLAGS="$NEW_FLAGS"
+          rustup run 1.95.0 rustc -vV
+          time rustup run 1.95.0 cargo build -v --release -p kornia-3d
+  bench:
+    name: Bench level 2 vs default
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { submodules: recursive }
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+        with: { pixi-version: v0.73.0, cache: false }
+      - name: Interleaved rounds
+        shell: bash
+        run: |
+          export RAYON_NUM_THREADS=4 CRITERION_HOME="$RUNNER_TEMP/criterion"
+          git rev-parse HEAD; lscpu; pixi run rustc -vV
+          bench() { # arm, then cargo/criterion args
+            local arm=$1 flags; shift
+            [ "$arm" = old ] && flags=$OLD_FLAGS || flags=$NEW_FLAGS
+            RUSTFLAGS="$flags" CARGO_TARGET_DIR="$RUNNER_TEMP/target-$arm" pixi run cargo bench "$@"
+          }
+          sets=("-p kornia-3d --bench bench_linalg --bench bench_dense_llt"
+                "-p kornia-algebra --bench bench_linalg"
+                "-p kornia-imgproc --bench bench_resize --bench bench_color")
+          for arm in old new; do for s in "${sets[@]}"; do bench $arm $s --no-run; done; done
+          i=0
+          for order in "old new" "new old" "old new" "new old" "old new"; do
+            i=$((i+1))
+            for arm in $order; do for s in "${sets[@]}"; do
+              bench $arm $s -- --noplot --warm-up-time 1 --measurement-time 3 --save-baseline "$arm$i"
+            done; done
+          done
+          python3 summarize.py "$CRITERION_HOME" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with: { name: criterion-682, path: "${{ runner.temp }}/criterion" }
